@@ -817,7 +817,7 @@ fn unwrap_session_guard_target(paths: &Paths, candidate: &str) -> String {
     clean
 }
 
-fn resolve_real_agy_binary(paths: &Paths) -> Result<String> {
+pub fn resolve_real_agy_binary(paths: &Paths) -> Result<String> {
     if let Some(found) = resolve_agy_executable(paths) {
         return Ok(unwrap_session_guard_target(paths, &found));
     }
@@ -835,6 +835,54 @@ fn resolve_real_agy_binary(paths: &Paths) -> Result<String> {
     Err(Error::NotFound(
         "Antigravity CLI ('agy') was not found; run 'agy-swap-rs install-agy'".to_string(),
     ))
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedIsolatedAgy {
+    pub agy_bin: String,
+    pub overlay_home: String,
+    pub email: String,
+    pub cargo_home: String,
+    pub rustup_home: String,
+    pub git_config_global: String,
+}
+
+pub fn prepare_isolated_agy_env(
+    paths: &Paths,
+    store: &Store,
+    vault: &Vault,
+    email: &str,
+) -> Result<PreparedIsolatedAgy> {
+    let accounts = store.load()?;
+    let norm_email = accounts
+        .resolve(email)
+        .map(ToString::to_string)
+        .or_else(|| normalize_email(email))
+        .ok_or_else(|| Error::NotFound(format!("account {email:?} not found")))?;
+
+    let _ = harvest_overlay_home(paths, store, vault, &norm_email);
+
+    let token_raw = accounts
+        .get(&norm_email)
+        .and_then(|acc| lookup_account_secret(vault, acc).ok().flatten())
+        .map(|(_, secret)| secret)
+        .or_else(|| vault.get(&format!("account:{norm_email}")).ok().flatten())
+        .ok_or_else(|| Error::Auth(format!("no saved OAuth token for {norm_email}")))?;
+
+    let overlay_home = prepare_account_overlay_home(paths, &norm_email, &token_raw)?;
+    let agy_bin = resolve_real_agy_binary(paths)?;
+    let cargo_home = join_path(&paths.home, ".cargo");
+    let rustup_home = join_path(&paths.home, ".rustup");
+    let git_config_global = join_path(&paths.home, ".gitconfig");
+
+    Ok(PreparedIsolatedAgy {
+        agy_bin,
+        overlay_home,
+        email: norm_email,
+        cargo_home,
+        rustup_home,
+        git_config_global,
+    })
 }
 
 fn run_isolated_agy_with<F>(

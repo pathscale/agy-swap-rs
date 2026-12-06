@@ -31,7 +31,8 @@ pub mod vault;
 pub use backup::BackupBundle;
 pub use http::{HttpClient, HttpResponse};
 pub use isolate::{
-    active_isolated_sessions, harvest_overlay_home, prepare_account_overlay_home, run_isolated_agy,
+    active_isolated_sessions, harvest_overlay_home, prepare_account_overlay_home,
+    prepare_isolated_agy_env, resolve_real_agy_binary, run_isolated_agy, PreparedIsolatedAgy,
     spawn_interactive_tty, write_keyring_bypass_marker_2036,
 };
 pub use logwatch::{FailoverResult, SwitchRuntime, SwitchRuntimeState};
