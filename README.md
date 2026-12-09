@@ -68,7 +68,3 @@ agy-swap-rs --use-account=1 image --prompt "isometric blueprint of a coastal lig
 ## License
 
 MIT or Apache-2.0, at your option.
-
-## Build status
-
-Temporarily broken for outside builds: this depends on private crates (`ekojit`, `ps-codegen`, and the crates.vip registry) that will be open sourced later. Until then it only builds inside the PathScale workspace with those checkouts next to it.
