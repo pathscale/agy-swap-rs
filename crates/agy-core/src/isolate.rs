@@ -11,13 +11,15 @@ use alloc::{
     vec::Vec,
 };
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use eko::file::File;
 use eko::path::Path;
 use serde_json::{Map, Value};
 
 use crate::model::{normalize_email, Account};
 use crate::oauth::{resolve_agy_executable, TokenBundle};
-use crate::paths::{clean_path_str, join_path, sha256_hex, Paths};
+use crate::paths::{clean_path_str, join_path, sha256_hex, wall_unix_ns, Paths};
 use crate::policy::lookup_account_secret;
 use crate::store::{atomic_write_private, ensure_private_dir, stat_mtime_ns, FileLock, Store};
 use crate::vault::Vault;
@@ -27,9 +29,18 @@ use crate::{Error, Result};
 pub const KEYRING_BYPASS_2036_UNIX: i64 = 2_082_758_400;
 
 const ENOEXEC_ERRNO: i32 = 8;
+const SEED_LOCK_STALE_NS: i64 = 30 * 1_000_000_000;
+const SEED_LOCK_WAIT_BUDGET_NS: i64 = 35 * 1_000_000_000;
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "C" {
     fn futimens(fd: eko::libc::c_int, times: *const eko::libc::timespec) -> eko::libc::c_int;
+    fn nanosleep(
+        req: *const eko::libc::timespec,
+        rem: *mut eko::libc::timespec,
+    ) -> eko::libc::c_int;
+    fn rmdir(path: *const eko::libc::c_char) -> eko::libc::c_int;
     fn symlink(
         target: *const eko::libc::c_char,
         linkpath: *const eko::libc::c_char,
@@ -523,6 +534,270 @@ fn seed_isolated_gemini_config(real_gemini_dir: &str, overlay_gemini_dir: &str) 
     Ok(())
 }
 
+struct SeedLockGuard {
+    path: String,
+}
+
+impl Drop for SeedLockGuard {
+    fn drop(&mut self) {
+        eko::file::remove_file(&self.path);
+    }
+}
+
+fn acquire_seed_lock(lock_path: &str) -> Result<SeedLockGuard> {
+    let start_ns = wall_unix_ns();
+    let pid = unsafe { eko::libc::getpid() };
+    let pid_bytes = format!("{pid}\n");
+    let c = Path::new(lock_path).as_c();
+    let sleep_ts = eko::libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 25_000_000,
+    };
+
+    loop {
+        let fd = unsafe {
+            eko::libc::open3(
+                c.as_ptr().cast(),
+                eko::libc::O_WRONLY | eko::libc::O_CREAT | eko::libc::O_EXCL,
+                0o600 as eko::libc::mode_t,
+            )
+        };
+        if fd >= 0 {
+            let _ = eko::file::set_cloexec(fd, true);
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            let _ = file.write_all(pid_bytes.as_bytes());
+            drop(file);
+            return Ok(SeedLockGuard {
+                path: lock_path.to_string(),
+            });
+        }
+        let err = eko::Errno::current();
+        if err.0 != eko::libc::EEXIST {
+            return Err(Error::Sys(err));
+        }
+        let now_ns = wall_unix_ns();
+        if let Ok(mtime_ns) = stat_mtime_ns(lock_path) {
+            if now_ns.saturating_sub(mtime_ns) >= SEED_LOCK_STALE_NS {
+                eko::file::remove_file(lock_path);
+                continue;
+            }
+        }
+        if now_ns.saturating_sub(start_ns) >= SEED_LOCK_WAIT_BUDGET_NS {
+            return Err(Error::Sys(err));
+        }
+        unsafe {
+            let _ = nanosleep(&sleep_ts, core::ptr::null_mut());
+        }
+    }
+}
+
+fn copy_private_dir_recursive(src_dir: &str, dst_dir: &str) -> Result<()> {
+    ensure_private_dir(dst_dir)?;
+    let Ok(entries) = eko::fs::read_dir(src_dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let Some(src_path) = entry.as_path().to_str() else {
+            continue;
+        };
+        let Ok(meta) = eko::file::symlink_metadata(src_path) else {
+            continue;
+        };
+        let is_link = (meta.mode() as eko::libc::mode_t & eko::libc::S_IFMT) == eko::libc::S_IFLNK;
+        if is_link {
+            continue;
+        }
+        let dst_path = join_path(dst_dir, name);
+        if meta.is_dir() {
+            copy_private_dir_recursive(src_path, &dst_path)?;
+        } else {
+            copy_private_file_if_present(src_path, &dst_path);
+        }
+    }
+    Ok(())
+}
+
+fn remove_dir_all_best_effort(path: &str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return;
+    }
+    let Ok(meta) = eko::file::symlink_metadata(trimmed) else {
+        return;
+    };
+    let is_link = (meta.mode() as eko::libc::mode_t & eko::libc::S_IFMT) == eko::libc::S_IFLNK;
+    if is_link || !meta.is_dir() {
+        eko::file::remove_file(trimmed);
+        return;
+    }
+    if let Ok(entries) = eko::fs::read_dir(trimmed) {
+        for entry in entries {
+            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.is_empty() || name == "." || name == ".." {
+                continue;
+            }
+            if let Some(child_path) = entry.as_path().to_str() {
+                remove_dir_all_best_effort(child_path);
+            }
+        }
+    }
+    let c = Path::new(trimmed).as_c();
+    unsafe {
+        let _ = rmdir(c.as_ptr().cast());
+    }
+}
+
+fn next_session_id() -> String {
+    let pid = unsafe { eko::libc::getpid() };
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now_ns = wall_unix_ns();
+    format!("{pid}-{seq}-{now_ns}")
+}
+
+struct SessionDirGuard {
+    path: String,
+}
+
+impl Drop for SessionDirGuard {
+    fn drop(&mut self) {
+        remove_dir_all_best_effort(&self.path);
+    }
+}
+
+fn prepare_session_overlay_home(account_overlay: &str, session_id: &str) -> Result<String> {
+    let sessions_root = join_path(account_overlay, "sessions");
+    ensure_private_dir(&sessions_root)?;
+    let session_dir = join_path(&sessions_root, session_id);
+    ensure_private_dir(&session_dir)?;
+
+    for dot_entry in [
+        ".cargo",
+        ".rustup",
+        ".gitconfig",
+        ".ssh",
+        ".config",
+        ".local",
+        ".claude",
+        ".bun",
+        "Library",
+    ] {
+        let src = join_path(account_overlay, dot_entry);
+        let dst = join_path(&session_dir, dot_entry);
+        ensure_symlink_best_effort(&src, &dst);
+    }
+
+    let acct_gemini = join_path(account_overlay, ".gemini");
+    let acct_cli_dir = join_path(&acct_gemini, "antigravity-cli");
+    let acct_ide_dir = join_path(&acct_gemini, "antigravity");
+
+    let session_gemini = join_path(&session_dir, ".gemini");
+    let session_cli_dir = join_path(&session_gemini, "antigravity-cli");
+    let session_ide_dir = join_path(&session_gemini, "antigravity");
+    ensure_private_dir(&session_gemini)?;
+    ensure_private_dir(&session_cli_dir)?;
+    ensure_private_dir(&session_ide_dir)?;
+
+    ensure_symlink_best_effort(
+        &join_path(&acct_cli_dir, "brain"),
+        &join_path(&session_cli_dir, "brain"),
+    );
+    ensure_symlink_best_effort(
+        &join_path(&acct_cli_dir, "log"),
+        &join_path(&session_cli_dir, "log"),
+    );
+    ensure_symlink_best_effort(
+        &join_path(&acct_gemini, "config"),
+        &join_path(&session_gemini, "config"),
+    );
+
+    for top_file in [
+        "GEMINI.md",
+        "mcp_config.json",
+        "settings.json",
+        "jetski-standalone-oauth-token",
+        "oauth_creds.json",
+        "google_accounts.json",
+    ] {
+        copy_private_file_if_present(
+            &join_path(&acct_gemini, top_file),
+            &join_path(&session_gemini, top_file),
+        );
+    }
+
+    copy_private_file_if_present(
+        &join_path(&acct_cli_dir, "settings.json"),
+        &join_path(&session_cli_dir, "settings.json"),
+    );
+    copy_private_file_if_present(
+        &join_path(&acct_cli_dir, "antigravity-oauth-token"),
+        &join_path(&session_cli_dir, "antigravity-oauth-token"),
+    );
+    copy_private_file_if_present(
+        &join_path(&acct_ide_dir, "antigravity-oauth-token"),
+        &join_path(&session_ide_dir, "antigravity-oauth-token"),
+    );
+
+    copy_private_dir_recursive(
+        &join_path(&acct_cli_dir, "cache"),
+        &join_path(&session_cli_dir, "cache"),
+    )?;
+    write_keyring_bypass_marker_2036(&session_gemini)?;
+    write_keyring_bypass_marker_2036(&session_ide_dir)?;
+
+    Ok(session_dir)
+}
+
+fn harvest_session_to_account_overlay(
+    session_overlay: &str,
+    account_overlay: &str,
+    norm_email: &str,
+) {
+    let session_gemini = join_path(session_overlay, ".gemini");
+    let acct_gemini = join_path(account_overlay, ".gemini");
+    if !eko::file::exists(&session_gemini) || !eko::file::exists(&acct_gemini) {
+        return;
+    }
+    let surfaces = [
+        "antigravity-cli/antigravity-oauth-token",
+        "antigravity/antigravity-oauth-token",
+        "jetski-standalone-oauth-token",
+        "oauth_creds.json",
+    ];
+    for rel in surfaces {
+        let session_path = join_path(&session_gemini, rel);
+        let acct_path = join_path(&acct_gemini, rel);
+        let Ok(raw) = eko::file::read_to_string(&session_path) else {
+            continue;
+        };
+        let Ok(cand) = TokenBundle::parse(&raw) else {
+            continue;
+        };
+        if let Some(ref hint) = cand.email_hint {
+            if !hint.eq_ignore_ascii_case(norm_email) {
+                continue;
+            }
+        }
+        let existing_bundle = eko::file::read_to_string(&acct_path)
+            .ok()
+            .and_then(|s| TokenBundle::parse(&s).ok());
+        let fresher = match &existing_bundle {
+            None => !cand.access_token.trim().is_empty(),
+            Some(cur) => is_overlay_bundle_fresher(cur, &cand, &session_path, &acct_path),
+        };
+        if fresher {
+            let _ = atomic_write_private(&acct_path, raw.as_bytes());
+        }
+    }
+}
+
 /// Prepare `<config_dir>/homes/<slug>/` (`0700`) with isolated `.gemini` OAuth files and host symlinks.
 pub fn prepare_account_overlay_home(paths: &Paths, email: &str, token_raw: &str) -> Result<String> {
     let norm_email = normalize_email(email)
@@ -540,6 +815,7 @@ pub fn prepare_account_overlay_home(paths: &Paths, email: &str, token_raw: &str)
     ensure_private_dir(&join_path(&paths.config_dir, "homes"))?;
     let overlay = overlay_home_dir(paths, &norm_email)?;
     ensure_private_dir(&overlay)?;
+    let _seed_lock = acquire_seed_lock(&join_path(&overlay, ".seed.lock"))?;
 
     if !paths.home.trim().is_empty() {
         for dot_entry in [
@@ -564,6 +840,7 @@ pub fn prepare_account_overlay_home(paths: &Paths, email: &str, token_raw: &str)
     let overlay_ide_dir = join_path(&overlay_gemini, "antigravity");
     ensure_private_dir(&overlay_gemini)?;
     ensure_private_dir(&overlay_cli_dir)?;
+    ensure_private_dir(&join_path(&overlay_cli_dir, "brain"))?;
     ensure_private_dir(&join_path(&overlay_cli_dir, "log"))?;
     ensure_private_dir(&overlay_ide_dir)?;
 
@@ -912,8 +1189,12 @@ where
         .ok_or_else(|| Error::Auth(format!("no saved OAuth token for {norm_email}")))?;
 
     let overlay_home = prepare_account_overlay_home(paths, &norm_email, &token_raw)?;
-    let pid = unsafe { eko::libc::getpid() };
-    let active_lock_path = join_path(&overlay_home, &format!(".active-{pid}.lock"));
+    let session_id = next_session_id();
+    let session_home = prepare_session_overlay_home(&overlay_home, &session_id)?;
+    let session_guard = SessionDirGuard {
+        path: session_home.clone(),
+    };
+    let active_lock_path = join_path(&overlay_home, &format!(".active-{session_id}.lock"));
     let active_guard = FileLock::acquire(&active_lock_path)?;
 
     let agy_bin = resolve_real_agy_binary(paths)?;
@@ -923,7 +1204,7 @@ where
 
     #[allow(unused_mut)]
     let mut env_overrides: Vec<(&str, &str)> = vec![
-        ("HOME", overlay_home.as_str()),
+        ("HOME", session_home.as_str()),
         ("WSL_INTEROP", "1"),
         ("AGY_SWAP_SKIP_SYNC", "1"),
         ("CARGO_HOME", cargo_home.as_str()),
@@ -938,7 +1219,9 @@ where
     let spawn_res = spawn(&agy_bin, &env_overrides);
     drop(active_guard);
     eko::file::remove_file(&active_lock_path);
+    harvest_session_to_account_overlay(&session_home, &overlay_home, &norm_email);
     let _ = harvest_overlay_home(paths, store, vault, &norm_email);
+    drop(session_guard);
     spawn_res.map(|code| (code, overlay_home))
 }
 
